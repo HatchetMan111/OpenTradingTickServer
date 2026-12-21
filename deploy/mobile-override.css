@@ -1,0 +1,23 @@
+/* OpenTick-Proxmox mobile override (nur <= 900px) */
+html,body{overflow-x:clip;overscroll-behavior-x:none}
+@media (max-width:900px){
+  body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;padding-top:env(safe-area-inset-top)}
+  body>*{min-width:0}
+  header,.ftop,.pane,.ticket{overscroll-behavior-x:contain}
+  footer{padding-bottom:env(safe-area-inset-bottom)}
+  input,select,textarea{font-size:16px}
+  .ind-menu input[type=number]{width:72px;min-height:40px;font-size:16px}
+  .tbl input{width:104px}
+  .sym-btn,.tfs button,.hbtn,.gh,.follow,.rail button,.tabs button,.bs button,.seg button,
+  .field button,.presets button,.submit,.act,.replay-bar button,.float-tools button,.maker .x,
+  .ind-menu label,.menu .row{min-height:40px}
+  .sym-btn,.hbtn,.gh,.follow,.menu .row,.ind-menu label{display:inline-flex;align-items:center}
+  .gh{min-width:40px;justify-content:center}
+  .rail button{width:40px}
+  .field button{width:40px;height:40px}
+  .tfs button,.hbtn{padding-left:10px;padding-right:10px}
+  .float-tools .c{width:28px;height:28px;margin:6px}
+  .maker{flex-wrap:wrap}
+  .maker>div{flex:1 1 150px;min-width:0}
+  .maker .x{min-width:40px;padding:0}
+}
