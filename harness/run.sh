@@ -118,7 +118,7 @@ case "$cmd" in
       echo "sync_wait: Failed to spawn container" >&2
       exit 0
     fi
-    rm -f "$STATE/$id.status" "$STATE/$id.version" "$STATE/$id.port" "$STATE/$id.service-active"
+    rm -f "$STATE/$id.status" "$STATE/$id.version" "$STATE/$id.port" "$STATE/$id.service-active" "$STATE/$id.api-active"
     echo "$id running $hostname" >> "$STATE/list.txt"
     echo "${MOCK_IP:-10.120.5.77}" > "$STATE/$id.ip"
     echo "$rootfs" > "$STATE/$id.rootfs"
@@ -141,7 +141,7 @@ case "$cmd" in
     if [[ -f "$STATE/destroy_fail" ]]; then exit 1; fi
     sed -i "/^$id /d" "$STATE/list.txt" 2>/dev/null || true
     rm -f "$STATE/$id.status" "$STATE/$id.ip" "$STATE/$id.create" "$STATE/$id.rootfs" \
-          "$STATE/$id.version" "$STATE/$id.port" "$STATE/$id.service-active"
+          "$STATE/$id.version" "$STATE/$id.port" "$STATE/$id.service-active" "$STATE/$id.api-active"
     ;;
   push)
     src="${2:-}"; dst="${3:-}"
@@ -188,6 +188,14 @@ case "$cmd" in
         esac
         ;;
       curl)
+        if [[ "$*" == *"/ot-api/health"* ]]; then
+          if [[ -f "$STATE/api_fail" || -f "$STATE/health_fail" ]]; then
+            if [[ "$*" == *"%{http_code}"* ]]; then echo -n "000"; else exit 7; fi
+            exit 0
+          fi
+          if [[ "$*" == *"%{http_code}"* ]]; then echo -n "200"; else echo '{"ok": true, "service": "opentick-api"}'; fi
+          exit 0
+        fi
         if [[ "$*" == *"%{http_code}"* ]]; then
           if [[ -f "$STATE/health_fail" ]]; then echo -n "000"; else echo -n "200"; fi
           exit 0
@@ -197,13 +205,25 @@ case "$cmd" in
           exit 0
         fi
         if [[ -f "$STATE/no_page" ]]; then echo "<html>leer</html>"; exit 0; fi
-        echo '<!doctype html><canvas id="chart"></canvas> OpenTick-Proxmox mobile override'
+        echo '<!doctype html><canvas id="chart"></canvas> OpenTick-Proxmox mobile override OpenTick-Proxmox enhancement otxSearchBtn /ot-api'
         ;;
       systemctl)
         sub="${1:-}"
         if [[ "$sub" == "is-active" ]]; then
           quiet=0
-          for a in "$@"; do [[ "$a" == "--quiet" ]] && quiet=1; done
+          want_api=0
+          for a in "$@"; do
+            [[ "$a" == "--quiet" ]] && quiet=1
+            [[ "$a" == "opentick-api" || "$a" == "opentick-api.service" ]] && want_api=1
+          done
+          if [[ "$want_api" == "1" ]]; then
+            if [[ -f "$STATE/$id.api-active" && ! -f "$STATE/api_service_fail" ]]; then
+              [[ "$quiet" == "0" ]] && echo "active"
+              exit 0
+            fi
+            [[ "$quiet" == "0" ]] && echo "inactive"
+            exit 3
+          fi
           if [[ -f "$STATE/$id.service-active" ]]; then
             [[ "$quiet" == "0" ]] && echo "active"
             exit 0
@@ -230,14 +250,20 @@ case "$cmd" in
           fi
           printf '%s\n' "${PORT:-8080}" > "$STATE/$id.port"
           touch "$STATE/$id.service-active"
+          if [[ -f "$STATE/api_service_fail" ]]; then
+            rm -f "$STATE/$id.api-active"
+          else
+            touch "$STATE/$id.api-active"
+          fi
           {
             echo "app=OpenTick"
-            echo "installer=${INSTALLER_VERSION:-1.0.0}"
+            echo "installer=${INSTALLER_VERSION:-1.1.0}"
             echo "upstream=RitOnchain/opentick"
             echo "upstream_ref=${UPSTREAM_REF:-main}"
             echo "mode=${MODE:-install}"
             echo "built_at=2026-12-21T00:00:00Z"
             echo "sha256=$(cat "$STATE/page_sha" 2>/dev/null || echo 1111111111111111111111111111111111111111111111111111111111111111)"
+            echo "proxy_sha256=$(cat "$STATE/proxy_sha" 2>/dev/null || echo 2222222222222222222222222222222222222222222222222222222222222222)"
           } > "$STATE/$id.version"
           echo "mock: setup-inner ausgefuehrt (MODE=${MODE:-?}, PORT=${PORT:-?}, TARBALL=${TARBALL_URL:-?})"
           exit 0
@@ -391,6 +417,33 @@ for a in "$@"; do
   case "$a" in http*) url="$a" ;; esac
   prev="$a"
 done
+if [[ "$url" == *"/ot-api/health"* ]]; then
+  if [[ -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" || -f "$STATE/api_host_fail" ]]; then
+    if [[ -n "$fmt" ]]; then echo -n "000"; else exit 7; fi
+    exit 0
+  fi
+  if [[ -n "$out" && "$out" != "/dev/null" ]]; then
+    printf '{"ok": true, "service": "opentick-api"}\n' > "$out"
+  fi
+  if [[ "$fmt" == *"%{http_code}"* ]]; then echo -n "200"; else echo '{"ok": true, "service": "opentick-api"}'; fi
+  exit 0
+fi
+if [[ "$url" == *"/ot-api/candles"* ]]; then
+  if [[ -f "$STATE/candles_fail" ]]; then
+    if [[ -n "$out" && "$out" != "/dev/null" ]]; then printf '{"ok": false, "error": "Datenquelle HTTP 503"}\n' > "$out"; fi
+    if [[ "$fmt" == *"%{http_code}"* ]]; then echo -n "502"; else echo '{"ok": false}'; fi
+    exit 0
+  fi
+  if [[ -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" ]]; then
+    if [[ -n "$fmt" ]]; then echo -n "000"; else exit 7; fi
+    exit 0
+  fi
+  if [[ -n "$out" && "$out" != "/dev/null" ]]; then
+    printf '{"ok": true, "symbol": "AAPL", "tf": "1d", "candles": [{"t": 1, "o": 1, "h": 1, "l": 1, "c": 1, "v": 0}]}\n' > "$out"
+  fi
+  if [[ "$fmt" == *"%{http_code}"* ]]; then echo -n "200"; else echo '{"ok": true, "candles": []}'; fi
+  exit 0
+fi
 if [[ -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" ]]; then
   if [[ -n "$fmt" ]]; then echo -n "000"; else exit 7; fi
   exit 0
@@ -403,7 +456,7 @@ if [[ -n "$out" && "$out" != "/dev/null" ]]; then
   if [[ -f "$STATE/no_page" ]]; then
     echo "<html>kein opentick</html>" > "$out"
   else
-    printf '<!doctype html><canvas id="chart"></canvas> OpenTick-Proxmox mobile override\n' > "$out"
+    printf '<!doctype html><canvas id="chart"></canvas> OpenTick-Proxmox mobile override OpenTick-Proxmox enhancement otxSearchBtn /ot-api\n' > "$out"
   fi
 fi
 if [[ "$fmt" == *"%{http_code}"* ]]; then
@@ -452,14 +505,17 @@ seed_ct() { # <id> <state> <name> [port] [sha]
   echo "${MOCK_IP:-10.120.5.77}" > "$STATE/$id.ip"
   {
     echo "app=OpenTick"
-    echo "installer=1.0.0"
+    echo "installer=1.1.0"
     echo "upstream=RitOnchain/opentick"
     echo "upstream_ref=main"
     echo "mode=install"
     echo "built_at=2026-12-21T00:00:00Z"
     echo "sha256=${sha}"
+    echo "proxy_sha256=2222222222222222222222222222222222222222222222222222222222222222"
   } > "$STATE/$id.version"
-  if [[ "$st" == "running" ]]; then touch "$STATE/$id.service-active"; fi
+  if [[ "$st" == "running" ]]; then
+    touch "$STATE/$id.service-active" "$STATE/$id.api-active"
+  fi
 }
 
 run() {
@@ -591,6 +647,9 @@ assert_exit 0
 assert_out "Storage automatisch gewählt: local ("
 assert_out "Template (vorhanden): local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst"
 assert_out "systemctl is-active opentick → active"
+assert_out "systemctl is-active opentick-api → active"
+assert_out "Aktien-Proxy vom Host erreichbar: /ot-api/health (HTTP 200)"
+assert_out "Datenquelle Aktien (Beispiel AAPL) liefert Kerzen"
 assert_out "http://10.120.5.77:8080/"
 assert_out "Root-PW"
 assert_out "--update"
@@ -613,6 +672,7 @@ assert_calls 1 "MODE=install PORT=8080"
 assert_state_contains "$STATE/250.create" "--hostname opentick"
 assert_state_contains "$STATE/250.port" "8080"
 assert_file "$STATE/250.service-active"
+assert_file "$STATE/250.api-active"
 assert_no_calls "pveam download"
 
 t "B2 nächste freie ID via pvesh nextid"
@@ -820,6 +880,28 @@ run --update --non-interactive
 assert_nonzero
 assert_out "Kein Container mit Hostname 'opentick'"
 
+t "B26 Proxy-Service inaktiv -> Verifikation scheitert"
+reset_state
+touch "$STATE/api_service_fail"
+run --non-interactive --id 250
+assert_nonzero
+assert_out "opentick-api (Aktien-Proxy) ist nicht aktiv"
+
+t "B27 Proxy-Health vom Host nicht erreichbar -> Abbruch"
+reset_state
+touch "$STATE/api_host_fail"
+run --non-interactive --id 250
+assert_nonzero
+assert_out "Aktien-Proxy nicht erreichbar"
+
+t "B28 Aktien-Upstream down -> Warnung, Installation bleibt grün"
+reset_state
+touch "$STATE/candles_fail"
+run --non-interactive --id 250
+assert_exit 0
+assert_out "Datenquelle Aktien (Beispiel AAPL) antwortet nicht"
+assert_out "Proxy läuft, Upstream evtl. gerade nicht erreichbar"
+
 # ══════════════════════════ C. Update ═══════════════════════════════════════
 t "C1 Update vorhandener CT (unveränderte Seite)"
 reset_state
@@ -830,6 +912,8 @@ assert_calls 1 "MODE=update PORT=8080"
 assert_no_calls "pct create"
 assert_out "Seite unverändert (sha256 aaaaaaaaaaaa...)"
 assert_out "systemctl is-active opentick → active"
+assert_out "systemctl is-active opentick-api → active"
+assert_out "Datenquelle Aktien (Beispiel AAPL) liefert Kerzen"
 
 t "C2 Update mit neuer Seite -> neuer SHA"
 reset_state
@@ -877,6 +961,8 @@ run --status
 assert_exit 0
 assert_out "Container : 205 (opentick) – running"
 assert_out "Service   : opentick aktiv"
+assert_out "Proxy     : opentick-api aktiv"
+assert_out "Symbolsuche: http://10.120.5.77:8080/ot-api/health (HTTP 200)"
 assert_out "http://10.120.5.77:8080/ (HTTP 200)"
 assert_out "sha256=aaaaaaaa"
 
@@ -962,6 +1048,51 @@ fi
 t "F3 Installer-Script: keine Secrets / bash -n"
 if bash -n "$INSTALLER"; then pass "bash -n OK"; else fail "bash -n fehlgeschlagen"; fi
 if /bin/grep -qE 'ghp_|github_pat_|AAAA[A-Za-z0-9]{20}' "$INSTALLER"; then fail "Secret-Muster gefunden"; else pass "keine Secret-Muster"; fi
+
+t "F4 app/enhance.js == Installer-Embed"
+awk "/<<'ENHANCE_EOF'/{f=1;next} /^ENHANCE_EOF\$/{f=0} f" "$INSTALLER" > "$CASE_DIR/enhance.js"
+if diff -q "$CASE_DIR/enhance.js" "$REPO_ROOT/app/enhance.js" >/dev/null 2>&1; then
+  pass "enhance.js identisch"
+else
+  fail "enhance.js unterscheidet sich von app/enhance.js"
+fi
+
+t "F5 app/opentick-proxy.py == Installer-Embed"
+awk "/<<'PROXY_EOF'/{f=1;next} /^PROXY_EOF\$/{f=0} f" "$INSTALLER" > "$CASE_DIR/proxy.py"
+if diff -q "$CASE_DIR/proxy.py" "$REPO_ROOT/app/opentick-proxy.py" >/dev/null 2>&1; then
+  pass "proxy.py identisch"
+else
+  fail "proxy.py unterscheidet sich von app/opentick-proxy.py"
+fi
+
+t "F6 deploy/opentick-api.service == Installer-Unit"
+awk "/<<'APIUNIT_EOF'/{f=1;next} /^APIUNIT_EOF\$/{f=0} f" "$INSTALLER" > "$CASE_DIR/api-unit.txt"
+if diff -q "$CASE_DIR/api-unit.txt" "$REPO_ROOT/deploy/opentick-api.service" >/dev/null 2>&1; then
+  pass "API-Unit identisch"
+else
+  fail "API-Unit unterscheidet sich von deploy/opentick-api.service"
+fi
+
+t "F7 Syntax: enhance.js (node) + proxy.py (python ast)"
+if command -v node >/dev/null 2>&1; then
+  if node --check "$REPO_ROOT/app/enhance.js" 2>"$CASE_DIR/node.err"; then pass "node --check enhance.js OK"; else fail "node --check enhance.js fehlgeschlagen" "$(cat "$CASE_DIR/node.err")"; fi
+else
+  pass "node nicht verfügbar – JS-Syntaxcheck übersprungen"
+fi
+if python3 - "$REPO_ROOT/app/opentick-proxy.py" <<'PYCHK' 2>"$CASE_DIR/py.err"
+import ast, sys
+ast.parse(open(sys.argv[1], encoding="utf-8").read())
+PYCHK
+then pass "python ast.parse proxy.py OK"; else fail "python Syntaxfehler in proxy.py" "$(cat "$CASE_DIR/py.err")"; fi
+
+t "F8 /ot-api-Proxy in nginx-Referenz + Installer"
+if /bin/grep -qF 'proxy_pass http://127.0.0.1:8091;' "$REPO_ROOT/deploy/nginx-opentick.conf" \
+   && /bin/grep -qF 'proxy_pass http://127.0.0.1:8091;' "$INSTALLER" \
+   && /bin/grep -qF 'location /ot-api/' "$INSTALLER"; then
+  pass "nginx /ot-api -> 127.0.0.1:8091 in beiden Dateien"
+else
+  fail "nginx /ot-api-Block fehlt oder weicht ab"
+fi
 
 # ── Abschluss ───────────────────────────────────────────────────────────────
 echo

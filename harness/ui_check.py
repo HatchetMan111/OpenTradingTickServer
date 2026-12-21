@@ -3,7 +3,7 @@
 
 Prüft eine laufende Instanz bei 320 / 360 / 375 / 390 / 414 / 430 px in mehreren
 UI-Zuständen (Start, Symbol-Menü, Indikator-Menü, Sidebar-Tabs, Footer-Tabs,
-Order-Typ LIMIT):
+Order-Typ LIMIT, Symbolsuche-Modal, Suchtreffer):
   - kein horizontales Scrollen (scrollWidth ≤ innerWidth, scrollX bleibt 0)
   - html/body: overflow-x: clip, overscroll-behavior-x: none
   - innere horizontale Scroller: overscroll-behavior-x: contain
@@ -38,6 +38,8 @@ STATES = [
     ("history-tab", ["#botTabs button[data-p='bHist']"]),
     ("alerts-tab", ["#botTabs button[data-p='bAlerts']"]),
     ("limit-order", ["#tkKinds button[data-k='LIMIT']"]),
+    ("search-modal", ["#otxSearchBtn"]),
+    ("search-results", ["#otxSearchBtn", "type:apple"]),
 ]
 
 CHECK_JS = r"""
@@ -180,11 +182,29 @@ def main() -> int:
                 # Creator-Popup schließen, damit es die Zustände nicht verdeckt
                 page.evaluate("() => { const m = document.getElementById('maker'); if (m) m.classList.remove('open'); }")
                 for sel in clicks:
-                    page.evaluate(
-                        "(s) => { const el = document.querySelector(s); if (el) el.click(); }",
-                        sel,
-                    )
-                    page.wait_for_timeout(250)
+                    if sel.startswith("type:"):
+                        query = sel.split(":", 1)[1]
+                        page.evaluate(
+                            """(q) => {
+                                const el = document.getElementById('otxInput');
+                                if (!el) return;
+                                el.value = q;
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                            }""",
+                            query,
+                        )
+                        try:
+                            page.wait_for_selector(".otx-row", timeout=15000)
+                        except Exception:
+                            errors.append(f"{state}: keine Suchtreffer für '{query}'")
+                            print(f"[FAIL] {state} :: keine Suchtreffer für '{query}'")
+                        page.wait_for_timeout(250)
+                    else:
+                        page.evaluate(
+                            "(s) => { const el = document.querySelector(s); if (el) el.click(); }",
+                            sel,
+                        )
+                        page.wait_for_timeout(250)
 
             for width in WIDTHS:
                 page.set_viewport_size({"width": width, "height": 844})
@@ -216,7 +236,7 @@ def main() -> int:
                 else:
                     print(label)
 
-            if SHOTS and state in ("initial", "symbol-menu", "indicator-menu", "limit-order"):
+            if SHOTS and state in ("initial", "symbol-menu", "indicator-menu", "limit-order", "search-modal", "search-results"):
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.wait_for_timeout(150)
                 page.screenshot(path=os.path.join(SHOTS, f"{state}-390.png"))

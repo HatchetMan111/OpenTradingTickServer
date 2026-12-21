@@ -9,6 +9,12 @@
 #  schlanken Debian-LXC aus. Der Browser holt Live-Kurse direkt von Binance
 #  (öffentliche API, kein Key); ohne Binance-Erreichbarkeit simulierte Daten.
 #
+#  Symbolsuche (v1.1.0): Über die eingebaute Suche lassen sich alle Binance-
+#  USDT-Paare (Krypto) sowie Aktien, ETFs und internationale Börsen (z. B. SAP,
+#  Apple, SPY) auswählen. Ein kleiner Python-Proxy (opentick-api.service,
+#  127.0.0.1:8091, nginx-Pfad /ot-api/) liefert dafür Schlusskurse/Charts von
+#  stockanalysis.com; Krypto kommt weiter direkt aus dem Browser.
+#
 #  Warum kein natives Rattle-Binary?
 #  Der Rattle-Bootstrap braucht 32 GB RAM und 4-6 Stunden (Build danach 16 GB,
 #  x86-64 mit AVX2) - für einen Proxmox-LXC-Installer ungeeignet. Details im README.
@@ -23,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Metadaten ────────────────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.0"
+INSTALLER_VERSION="1.1.0"
 APP_NAME="OpenTick"
 APP_SLUG="opentick"
 SERVICE_NAME="opentick"
@@ -118,6 +124,8 @@ on_error() {
         if pct status "$CT_ID" 2>/dev/null | grep -q running; then
           pct exec "$CT_ID" -- systemctl status "$SERVICE_NAME" --no-pager -l 2>&1 || true
           pct exec "$CT_ID" -- journalctl -u "$SERVICE_NAME" -n 30 --no-pager 2>&1 || true
+          pct exec "$CT_ID" -- systemctl status "${SERVICE_NAME}-api" --no-pager -l 2>&1 || true
+          pct exec "$CT_ID" -- journalctl -u "${SERVICE_NAME}-api" -n 30 --no-pager 2>&1 || true
           pct exec "$CT_ID" -- sh -c 'tail -n 40 /var/log/opentick-setup.log 2>/dev/null || true' 2>&1 || true
           pct exec "$CT_ID" -- sh -c 'tail -n 20 /var/log/opentick/nginx-error.log 2>/dev/null || true' 2>&1 || true
         fi
@@ -179,6 +187,8 @@ Umgebungsvariablen: CTID CPU RAM DISK SWAP UNPRIV BRIDGE STATIC_IP GATEWAY
 Die App ist die offizielle OpenTick-Browser-App (130 KB, ein HTML-Dokument).
 Live-Kurse kommen im Browser direkt von Binance; Paper-Konto und Zeichnungen
 bleiben im Browser (localStorage).
+Symbolsuche: 🔍 im Terminal öffnet die Suche für Krypto (alle Binance-USDT-Paare),
+Aktien, ETFs und internationale Börsen (opentick-api-Proxy im Container).
 EOF
 }
 
@@ -746,6 +756,8 @@ write_inner_script() {
 # OpenTick – In-Container-Setup (idempotent, safe für Update & Re-Run)
 # Variablen via env: MODE, PORT, INSTALL_DIR, WEBROOT, TARBALL_URL,
 #                    UPSTREAM_REF, INSTALLER_VERSION
+# Enthält die Symbolsuche (app/enhance.js) und den Aktien-Proxy
+# (app/opentick-proxy.py -> /opt/opentick/proxy.py, opentick-api.service).
 # =============================================================================
 set -Eeuo pipefail
 trap 'echo "✘ Setup-Fehler: Exit $? in Zeile $LINENO: $BASH_COMMAND" >&2' ERR
@@ -790,11 +802,1173 @@ for f in web/terminal.src.html web/engine.js tools/build_html.py; do
   [[ -f "${SRC}/${f}" ]] || die "Upstream-Datei fehlt: ${f} (Repo-Struktur geändert?)"
 done
 
+# Symbolsuche (Aktien/ETFs + alle Binance-USDT-Paare) als JS-Erweiterung an die
+# Engine anhängen und den lokalen Daten-Proxy nach /opt/opentick legen.
+cat > "${WORK}/enhance.js" <<'ENHANCE_EOF'
+/* OpenTick-Proxmox enhancement v1: dynamic symbol search (stocks/ETFs via /ot-api, all Binance USDT pairs). */
+(function () {
+  'use strict';
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const OT = window.OT;
+  if (!OT || OT.__otxEnhanced) return;
+  OT.__otxEnhanced = true;
+
+  const API_BASE = '/ot-api';
+  const LS_EXTRA = 'opentick.extraSymbols';
+  const LS_SYMBOL = 'opentick.symbol';
+  const LS_BINANCE = 'opentick.binanceSymbols';
+  const BINANCE_PRICE_URL = 'https://data-api.binance.vision/api/v3/ticker/price';
+  const STOCK_POLL_MS = 10000;
+
+  const httpJson = async (path, timeoutMs = 12000) => {
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(API_BASE + path, {
+        headers: { Accept: 'application/json' },
+        signal: ctl ? ctl.signal : undefined,
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || j.ok === false) throw new Error(j.error || ('Server HTTP ' + res.status));
+      return j;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const loadExtraDefs = () => {
+    try {
+      const v = JSON.parse(localStorage.getItem(LS_EXTRA) || '[]');
+      return Array.isArray(v) ? v.filter((d) => d && d.id && d.symbol && (d.dbSymbol || d.pair)) : [];
+    } catch (_) {
+      return [];
+    }
+  };
+  const saveExtraDefs = (defs) => {
+    try { localStorage.setItem(LS_EXTRA, JSON.stringify(defs)); } catch (_) { /* storage off */ }
+  };
+
+  function cryptoTick(price) {
+    const p = Number(price);
+    if (!(p > 0)) return 0.01;
+    const dec = Math.min(6, Math.max(2, Math.ceil(-Math.log10(p)) + 4));
+    return Math.pow(10, -dec);
+  }
+
+  // Binance USDT symbol catalogue (prices included), cached 6h in localStorage.
+  let _binanceList = null;
+  async function binanceCatalogue() {
+    if (_binanceList) return _binanceList;
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_BINANCE) || 'null');
+      if (raw && Array.isArray(raw.list) && raw.list.length > 50 && Date.now() - raw.at < 6 * 3600 * 1000) {
+        _binanceList = raw.list;
+        return _binanceList;
+      }
+    } catch (_) { /* ignore */ }
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), 9000) : null;
+    try {
+      const res = await fetch(BINANCE_PRICE_URL, ctl ? { signal: ctl.signal } : undefined);
+      if (!res.ok) throw new Error('Binance HTTP ' + res.status);
+      const arr = await res.json();
+      const list = (Array.isArray(arr) ? arr : [])
+        .filter((x) => x && typeof x.symbol === 'string' && x.symbol.endsWith('USDT') && Number(x.price) > 0)
+        .map((x) => ({ symbol: x.symbol, base: x.symbol.slice(0, -4), price: Number(x.price) }))
+        .sort((a, b) => a.symbol.localeCompare(b.symbol));
+      if (list.length) {
+        _binanceList = list;
+        try { localStorage.setItem(LS_BINANCE, JSON.stringify({ at: Date.now(), list })); } catch (_) { /* ignore */ }
+      }
+      return list;
+    } catch (_) {
+      try {
+        const raw = JSON.parse(localStorage.getItem(LS_BINANCE) || 'null');
+        if (raw && Array.isArray(raw.list)) return raw.list;
+      } catch (_) { /* ignore */ }
+      return [];
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function enhance(be) {
+    if (be.__otx) return be;
+    const live = be.source === 'binance';
+    const otx = {
+      live: live,
+      change: {},
+      inflight: new Map(),
+      cache: live ? be.cache : new Map(),
+      defs: loadExtraDefs(),
+      pollTimer: null,
+    };
+    be.__otx = otx;
+    const cache = otx.cache;
+
+    if (live) {
+      const origOpenStream = be.openStream.bind(be);
+      be.openStream = function () {
+        const all = this.markets;
+        this.markets = all.filter((m) => !m.otSource || m.otSource === 'binance');
+        try { return origOpenStream(); } finally { this.markets = all; }
+      };
+    }
+    const origEnsure = typeof be.ensure === 'function' ? be.ensure.bind(be) : null;
+    const origIngest = be.ingest.bind(be);
+    const origNextPrice = be.nextPrice.bind(be);
+    const origDom = be.dom.bind(be);
+    const origBarsFor = be.barsFor.bind(be);
+    const origCandles = be.candles.bind(be);
+    const origChange24 = be.change24h.bind(be);
+
+    const ttlFor = (tf) => (tf === '1d' || tf === '1w') ? 600000 : 30000;
+
+    function stockBars(m, tf, cutoff) {
+      const c = cache.get(`${m.inst.id}|${tf}`);
+      let bars = c && c.bars ? c.bars.map((b) => ({ ...b })) : [];
+      if (cutoff != null) bars = bars.filter((b) => b.t <= cutoff);
+      return bars;
+    }
+
+    async function ensureStock(m, tf, force) {
+      const key = `${m.inst.id}|${tf}`;
+      const have = cache.get(key);
+      if (have && !force && Date.now() - have.at < ttlFor(tf)) return;
+      if (otx.inflight.has(key)) return otx.inflight.get(key);
+      const p = httpJson(`/candles?symbol=${encodeURIComponent(m.dbSymbol)}&tf=${encodeURIComponent(tf)}&limit=1500`)
+        .then((j) => {
+          const bars = (j.candles || [])
+            .map((b) => ({ t: +b.t, o: +b.o, h: +b.h, l: +b.l, c: +b.c, v: +b.v || 0 }))
+            .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.o) && Number.isFinite(b.h) && Number.isFinite(b.l) && Number.isFinite(b.c) && b.c > 0)
+            .sort((a, b) => a.t - b.t);
+          if (!bars.length) throw new Error('Keine Kursdaten für ' + m.dbSymbol);
+          cache.set(key, { bars: bars, at: Date.now() });
+        })
+        .catch((e) => {
+          if (!have) throw e;
+          have.at = Date.now() - ttlFor(tf) / 2;
+        })
+        .finally(() => otx.inflight.delete(key));
+      otx.inflight.set(key, p);
+      return p;
+    }
+
+    be.ensure = function (m, tf, force = false, timeoutMs = 8000) {
+      if (m.otSource === 'stock') return ensureStock(m, tf, force);
+      if (origEnsure) return origEnsure(m, tf, force, timeoutMs);
+      return Promise.resolve();
+    };
+    be.ingest = function (m, tSec, price, vol) {
+      if (m.otSource === 'stock') return;
+      return origIngest(m, tSec, price, vol);
+    };
+    be.nextPrice = function (m) {
+      if (m.otSource === 'stock') return { price: m.last, vol: 0 };
+      return origNextPrice(m);
+    };
+    be.dom = async function (sym, levels = 12) {
+      const m = this.market(sym);
+      if (m.otSource === 'stock') {
+        return OT.syntheticBook(sym, OT.toMicro(m.last), OT.toMicro(m.inst.tick), Math.min(50, Math.max(1, levels)));
+      }
+      return origDom(sym, levels);
+    };
+    be.barsFor = function (m, tf, cutoff) {
+      if (m.otSource === 'stock') return stockBars(m, tf, cutoff);
+      return origBarsFor(m, tf, cutoff);
+    };
+    be.candles = async function (q) {
+      const m = this.market(q.symbol);
+      if (m.otSource === 'stock') {
+        const tf = OT.TF_SECS[q.tf] ? q.tf : '1m';
+        await ensureStock(m, tf);
+        if (m.replay.state !== 'off') await ensureStock(m, m.replay.tf);
+      }
+      return origCandles(q);
+    };
+    be.change24h = function (m) {
+      if (m.otSource === 'stock') return otx.change[m.inst.id] || 0;
+      return origChange24(m);
+    };
+
+    function makeMarket(def) {
+      const m = {
+        inst: {
+          id: def.id,
+          symbol: def.symbol,
+          base: def.base || def.symbol,
+          quote: def.quote || 'USD',
+          tick: Number(def.tick) > 0 ? Number(def.tick) : 0.01,
+          maxLeverage: Number(def.maxLeverage) > 0 ? Number(def.maxLeverage) : 10,
+        },
+        minutes: [],
+        dailyOld: [],
+        last: 0,
+        replay: new OT.Replay(0),
+        replayTime: 0,
+        otSource: def.source === 'binance' ? 'binance' : 'stock',
+      };
+      if (m.otSource === 'binance') m.pair = def.pair;
+      else m.dbSymbol = def.dbSymbol;
+      return m;
+    }
+
+    function findExisting(def) {
+      return be.markets.find((m) => {
+        if (def.source === 'stock') return m.otSource === 'stock' && m.dbSymbol === def.dbSymbol;
+        if (def.source === 'binance') return m.pair === def.pair;
+        return false;
+      }) || null;
+    }
+
+    async function fetchStockQuote(db) {
+      try {
+        const j = await httpJson(`/quotes?symbols=${encodeURIComponent(db)}`);
+        const q = j.quotes && j.quotes[db];
+        if (q && Number(q.last) > 0) {
+          return { last: Number(q.last), changePct: Number(q.changePct) || 0, ts: Number(q.ts) || 0 };
+        }
+      } catch (_) { /* ignore */ }
+      return null;
+    }
+
+    async function initMarket(def) {
+      const m = makeMarket(def);
+      be.markets.push(m);
+      if (live) {
+        if (!be.vol) be.vol = {};
+        if (!be.change) be.change = {};
+        if (!be.book) be.book = {};
+        be.vol[m.inst.id] = 0;
+        be.change[m.inst.id] = 0;
+      }
+      try {
+        if (m.otSource === 'binance') {
+          if (!live) throw new Error('Binance ist nicht erreichbar (Krypto-Live nicht verfügbar)');
+          await origEnsure(m, '1m', true, 8000);
+          const c = cache.get(`${m.inst.id}|1m`);
+          const bars = c && c.bars ? c.bars : [];
+          if (!bars.length) throw new Error('Keine Binance-Kerzen für ' + m.pair);
+          m.last = bars[bars.length - 1].c;
+          try {
+            const syms = encodeURIComponent(JSON.stringify([m.pair]));
+            const [stats, books] = await Promise.all([
+              be.getJson(`/api/v3/ticker/24hr?symbols=${syms}`),
+              be.getJson(`/api/v3/ticker/bookTicker?symbols=${syms}`),
+            ]);
+            const st = Array.isArray(stats) ? stats.find((x) => x.symbol === m.pair) : null;
+            const bk = Array.isArray(books) ? books.find((x) => x.symbol === m.pair) : null;
+            if (st) be.change[m.inst.id] = +st.priceChangePercent || 0;
+            if (bk) be.book[m.inst.id] = { bid: +bk.bidPrice, ask: +bk.askPrice };
+          } catch (_) { /* stream delivers stats too */ }
+        } else {
+          await ensureStock(m, '1d', true);
+          const c = cache.get(`${m.inst.id}|1d`);
+          const bars = c && c.bars ? c.bars : [];
+          if (!bars.length) throw new Error('Keine Kursdaten für ' + m.dbSymbol);
+          m.last = bars[bars.length - 1].c;
+          const q = await fetchStockQuote(m.dbSymbol);
+          if (q) {
+            m.last = q.last;
+            otx.change[m.inst.id] = q.changePct;
+          } else if (bars.length > 1 && bars[bars.length - 2].c > 0) {
+            const prev = bars[bars.length - 2].c;
+            otx.change[m.inst.id] = ((m.last - prev) / prev) * 100;
+          }
+          if (m.last < 0.01) m.inst.tick = 0.000001;
+          else if (m.last < 1) m.inst.tick = 0.0001;
+        }
+        if (!(m.last > 0)) throw new Error('Kein Kurs für ' + def.symbol);
+        m.tickPrice = m.last;
+        be.engine.setLastPrice(m.inst.id, OT.toMicro(m.last));
+        return m;
+      } catch (e) {
+        const idx = be.markets.indexOf(m);
+        if (idx >= 0) be.markets.splice(idx, 1);
+        throw e;
+      }
+    }
+
+    function reopenStream() {
+      if (!live) return;
+      const ws = be.ws;
+      if (ws) {
+        try { ws.onclose = null; ws.close(); } catch (_) { /* already closed */ }
+      }
+      be.ws = null;
+      try { be.openStream(); } catch (_) { /* stream is best-effort */ }
+    }
+
+    async function initSaved() {
+      const saved = otx.defs;
+      if (!saved.length) return;
+      let addedBinance = false;
+      let addedAny = false;
+      for (const def of saved) {
+        if (!def || !def.id || !def.symbol) continue;
+        if (findExisting(def)) continue;
+        try {
+          const m = await initMarket(def);
+          addedAny = true;
+          if (m.otSource === 'binance') addedBinance = true;
+        } catch (e) {
+          console.warn('OpenTick: gespeichertes Symbol nicht geladen:', def.symbol, e && e.message ? e.message : e);
+        }
+      }
+      if (addedBinance) reopenStream();
+      if (addedAny) startPolling();
+    }
+
+    async function pollStocks() {
+      const stocks = be.markets.filter((m) => m.otSource === 'stock');
+      if (!stocks.length) return;
+      const syms = Array.from(new Set(stocks.map((m) => m.dbSymbol)));
+      try {
+        const j = await httpJson('/quotes?symbols=' + encodeURIComponent(syms.join(',')));
+        const quotes = j.quotes || {};
+        for (const m of stocks) {
+          const q = quotes[m.dbSymbol];
+          if (!q) continue;
+          const last = Number(q.last);
+          if (!(last > 0)) continue;
+          m.last = last;
+          if (Number.isFinite(Number(q.changePct))) otx.change[m.inst.id] = Number(q.changePct);
+          if (live) {
+            if (!be.book) be.book = {};
+            be.book[m.inst.id] = { bid: last, ask: last };
+          }
+          const ts = Number(q.ts) > 0 ? Math.floor(Number(q.ts)) : Math.floor(Date.now() / 1000);
+          for (const [key, c] of cache) {
+            if (!key.startsWith(m.inst.id + '|') || !c || !c.bars || !c.bars.length) continue;
+            const tf = key.slice(key.indexOf('|') + 1);
+            const step = OT.TF_SECS[tf];
+            if (!step) continue;
+            const lastBar = c.bars[c.bars.length - 1];
+            if (ts < lastBar.t) continue;
+            if (ts < lastBar.t + step) {
+              if (last > lastBar.h) lastBar.h = last;
+              if (last < lastBar.l) lastBar.l = last;
+              lastBar.c = last;
+            } else if (ts < lastBar.t + step * 60) {
+              OT.ingestAligned(c.bars, step, ts, last, 0);
+            }
+          }
+        }
+      } catch (_) { /* transient proxy error */ }
+    }
+
+    function startPolling() {
+      if (otx.pollTimer) return;
+      if (!be.markets.some((m) => m.otSource === 'stock')) return;
+      otx.pollTimer = setInterval(() => {
+        if (document.visibilityState !== 'hidden') pollStocks();
+      }, STOCK_POLL_MS);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') pollStocks();
+      });
+      pollStocks();
+    }
+
+    be.searchSymbols = async function (query) {
+      const q = String(query || '').trim();
+      if (!q) return [];
+      const stocks = [];
+      try {
+        const j = await httpJson('/search?q=' + encodeURIComponent(q));
+        for (const r of (j.results || [])) {
+          if (!r || !r.dbSymbol) continue;
+          stocks.push({
+            symbol: r.symbol,
+            displaySymbol: r.symbol,
+            name: r.name || r.symbol,
+            exchange: r.exchange || '',
+            type: r.type || 'Aktie',
+            source: 'stock',
+            dbSymbol: r.dbSymbol,
+            base: r.base || r.symbol,
+            quote: r.quote || 'USD',
+            tick: Number(r.tick) > 0 ? Number(r.tick) : 0.01,
+          });
+        }
+      } catch (_) { /* stock search unavailable */ }
+      const cryptoTop = [];
+      const cryptoRest = [];
+      try {
+        const list = await binanceCatalogue();
+        const uq = q.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (uq) {
+          const hits = [];
+          for (const s of list) {
+            if (s.symbol.includes(uq) || s.base.includes(uq)) {
+              const rank = s.base === uq ? 0 : (s.symbol === uq + 'USDT' ? 0 : (s.symbol.startsWith(uq) ? 1 : 2));
+              hits.push({
+                symbol: s.symbol,
+                displaySymbol: s.symbol,
+                name: s.base + ' / USDT · Binance',
+                exchange: 'Binance',
+                type: 'Krypto',
+                source: 'binance',
+                pair: s.symbol,
+                base: s.base,
+                quote: 'USDT',
+                last: s.price,
+                tick: cryptoTick(s.price),
+                _rank: rank,
+              });
+            }
+          }
+          hits.sort((a, b) => a._rank - b._rank || a.symbol.length - b.symbol.length || a.symbol.localeCompare(b.symbol));
+          for (const h of hits.slice(0, 12)) {
+            const rank = h._rank;
+            delete h._rank;
+            if (rank === 0) cryptoTop.push(h);
+            else cryptoRest.push(h);
+          }
+        }
+      } catch (_) { /* Binance catalogue unavailable */ }
+      const out = cryptoTop.concat(stocks, cryptoRest);
+      const seen = new Set();
+      return out.filter((r) => {
+        const k = r.source + ':' + (r.dbSymbol || r.pair || r.symbol);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }).slice(0, 40);
+    };
+
+    be.addSymbolFromResult = async function (res) {
+      if (!res || !res.source) throw new Error('Ungültiges Symbol');
+      const existing = findExisting(res);
+      if (existing) return { id: existing.inst.id, existed: true };
+      const id = Math.max(
+        1000,
+        ...be.markets.map((m) => Number(m.inst.id) || 0),
+        ...otx.defs.map((d) => Number(d.id) || 0)
+      ) + 1;
+      const basePrice = Number(res.last) || 0;
+      const tick = res.source === 'binance' ? cryptoTick(basePrice || 1) : (Number(res.tick) > 0 ? Number(res.tick) : 0.01);
+      const def = {
+        id: id,
+        symbol: res.displaySymbol || res.symbol,
+        name: res.name || res.symbol,
+        exchange: res.exchange || '',
+        type: res.type || '',
+        source: res.source,
+        dbSymbol: res.source === 'stock' ? String(res.dbSymbol || res.symbol) : undefined,
+        pair: res.source === 'binance' ? String(res.pair || res.symbol) : undefined,
+        base: res.base || res.symbol,
+        quote: res.quote || (res.source === 'binance' ? 'USDT' : 'USD'),
+        tick: tick,
+        maxLeverage: 10,
+      };
+      await initMarket(def);
+      const same = (d) => d && d.source === def.source &&
+        ((def.source === 'stock' && d.dbSymbol === def.dbSymbol) || (def.source === 'binance' && d.pair === def.pair));
+      otx.defs = otx.defs.filter((d) => !same(d));
+      otx.defs.push(def);
+      saveExtraDefs(otx.defs);
+      if (live && def.source === 'binance') reopenStream();
+      startPolling();
+      return { id: id, def: def, existed: false };
+    };
+
+    be.removeSymbol = function (id) {
+      otx.defs = otx.defs.filter((d) => Number(d.id) !== Number(id));
+      saveExtraDefs(otx.defs);
+    };
+
+    otx.init = async function () {
+      await initSaved();
+      startPolling();
+    };
+    return be;
+  }
+
+  const origConnect = OT.connect;
+  OT.connect = async function () {
+    const be = await origConnect.apply(this, arguments);
+    try {
+      if (be && typeof be.markets !== 'undefined' && typeof be.engine !== 'undefined') {
+        enhance(be);
+        await be.__otx.init();
+        window.__otxBackend = be;
+      }
+    } catch (e) {
+      console.warn('OpenTick enhancement:', e);
+    }
+    return be;
+  };
+
+  // ---------- UI: search button, symbol-menu row and modal ----------
+  let modal = null, inputEl = null, resultsEl = null, statusEl = null, savedEl = null;
+  let searchSeq = 0, debounceTimer = null;
+
+  function injectStyles() {
+    if (document.getElementById('otxStyle')) return;
+    const st = document.createElement('style');
+    st.id = 'otxStyle';
+    st.textContent = `
+.otx-hbtn{padding:4px 8px !important;font-size:14px;line-height:1}
+.otx-menu-row{color:var(--accent) !important;font-weight:600}
+.otx-modal{position:fixed;inset:0;z-index:300;background:rgba(4,6,10,.72);display:none;align-items:flex-start;justify-content:center;padding:max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain}
+.otx-modal.open{display:flex}
+.otx-box{width:min(560px,100%);max-height:calc(100dvh - 24px);display:flex;flex-direction:column;background:#12151c;border:1px solid #222836;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.75);color:#d7dce5;font:14px/1.4 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+.otx-head{display:flex;align-items:center;justify-content:space-between;padding:8px 8px 8px 14px;border-bottom:1px solid #222836;font-weight:700;font-size:15px}
+.otx-close{width:40px;height:40px;min-width:40px;display:grid;place-items:center;border-radius:8px;color:#d7dce5;font-size:16px;flex:none}
+.otx-close:hover{background:#171b24}
+.otx-body{padding:12px 14px 14px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.otx-input{width:100%;min-height:44px;font-size:16px;padding:10px 12px;border-radius:8px;border:1px solid #222836;background:#0c0e13;color:#d7dce5;outline:0;font-family:inherit}
+.otx-input:focus{border-color:rgba(22,199,132,.4)}
+.otx-status{color:#7d8698;font-size:12px;min-height:16px}
+.otx-status.err{color:#ff8a92}
+.otx-results{display:flex;flex-direction:column;gap:2px;min-width:0}
+.otx-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:44px;padding:8px 10px;border-radius:8px;text-align:left;color:#d7dce5;background:transparent;border:0;cursor:pointer}
+.otx-row:hover,.otx-row:focus{background:#171b24}
+.otx-row:disabled{opacity:.5;cursor:default}
+.otx-row-main{display:flex;flex-direction:column;min-width:0;flex:1}
+.otx-row-sym{font-family:var(--mono,ui-monospace,monospace);font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.otx-row-name{color:#7d8698;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.otx-row-side{display:flex;align-items:center;gap:6px;flex:none}
+.otx-badge{font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;background:rgba(59,130,246,.13);color:#93b4f5;white-space:nowrap}
+.otx-badge.crypto{background:rgba(22,199,132,.13);color:#16c784}
+.otx-exch{color:#7d8698;font-size:11px;white-space:nowrap}
+.otx-saved{margin-top:4px;border-top:1px solid #222836;padding-top:10px;display:flex;flex-direction:column;gap:6px}
+.otx-saved h4{font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#7d8698;font-weight:700}
+.otx-saved-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;font-size:13px;min-width:0}
+.otx-saved-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.otx-del{min-width:40px;min-height:40px;border-radius:8px;color:#ff8a92;font-size:15px;flex:none}
+.otx-del:hover{background:rgba(234,57,67,.11)}
+`;
+    document.head.appendChild(st);
+  }
+
+  function setStatus(text, isErr) {
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    statusEl.className = 'otx-status' + (isErr ? ' err' : '');
+  }
+
+  function renderSaved() {
+    if (!savedEl) return;
+    const be = window.__otxBackend;
+    const defs = (be && be.__otx && Array.isArray(be.__otx.defs)) ? be.__otx.defs : loadExtraDefs();
+    savedEl.innerHTML = '';
+    if (!defs.length) return;
+    const h = document.createElement('h4');
+    h.textContent = 'Meine Symbole';
+    savedEl.appendChild(h);
+    for (const d of defs) {
+      const row = document.createElement('div');
+      row.className = 'otx-saved-row';
+      const label = document.createElement('span');
+      label.textContent = (d.symbol || '?') + (d.name ? ' – ' + d.name : '');
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'otx-del';
+      del.title = 'Symbol entfernen';
+      del.setAttribute('aria-label', 'Symbol entfernen');
+      del.textContent = '✕';
+      del.addEventListener('click', () => {
+        try {
+          if (be && typeof be.removeSymbol === 'function') be.removeSymbol(d.id);
+          else saveExtraDefs(loadExtraDefs().filter((x) => Number(x.id) !== Number(d.id)));
+          let cur = null;
+          try { cur = JSON.parse(localStorage.getItem(LS_SYMBOL) || 'null'); } catch (_) { /* ignore */ }
+          if (Number(cur) === Number(d.id)) {
+            try { localStorage.setItem(LS_SYMBOL, '1'); } catch (_) { /* ignore */ }
+          }
+          location.reload();
+        } catch (_) { /* ignore */ }
+      });
+      row.appendChild(label);
+      row.appendChild(del);
+      savedEl.appendChild(row);
+    }
+  }
+
+  function closeModal() {
+    if (modal) modal.classList.remove('open');
+  }
+
+  function openModal() {
+    createModal();
+    modal.classList.add('open');
+    renderSaved();
+    setTimeout(() => { try { inputEl.focus(); } catch (_) { /* ignore */ } }, 30);
+  }
+
+  async function addAndGo(r, row) {
+    const be = window.__otxBackend;
+    if (!be || typeof be.addSymbolFromResult !== 'function') {
+      setStatus('Backend nicht bereit – bitte Seite neu laden.', true);
+      return;
+    }
+    if (row) row.disabled = true;
+    setStatus('Lade ' + (r.displaySymbol || r.symbol) + ' …', false);
+    try {
+      const res = await be.addSymbolFromResult(r);
+      try { localStorage.setItem(LS_SYMBOL, JSON.stringify(res.id)); } catch (_) { /* ignore */ }
+      setStatus('Öffne ' + (r.displaySymbol || r.symbol) + ' …', false);
+      location.reload();
+    } catch (e) {
+      if (row) row.disabled = false;
+      setStatus('Konnte das Symbol nicht laden: ' + (e && e.message ? e.message : e), true);
+    }
+  }
+
+  async function runSearch() {
+    const q = inputEl.value.trim();
+    const seq = ++searchSeq;
+    if (!q) {
+      resultsEl.innerHTML = '';
+      setStatus('', false);
+      return;
+    }
+    setStatus('Suche …', false);
+    let results = [];
+    try {
+      const be = window.__otxBackend;
+      if (!be || typeof be.searchSymbols !== 'function') throw new Error('Backend nicht bereit');
+      results = await be.searchSymbols(q);
+    } catch (e) {
+      if (seq === searchSeq) setStatus('Suche fehlgeschlagen: ' + (e && e.message ? e.message : e), true);
+      return;
+    }
+    if (seq !== searchSeq) return;
+    resultsEl.innerHTML = '';
+    if (!results.length) {
+      setStatus('Keine Treffer für „' + q + '“.', false);
+      return;
+    }
+    setStatus(results.length + ' Treffer', false);
+    for (const r of results) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'otx-row';
+      const main = document.createElement('span');
+      main.className = 'otx-row-main';
+      const sym = document.createElement('span');
+      sym.className = 'otx-row-sym';
+      sym.textContent = r.displaySymbol || r.symbol;
+      const nm = document.createElement('span');
+      nm.className = 'otx-row-name';
+      nm.textContent = r.name || '';
+      main.appendChild(sym);
+      main.appendChild(nm);
+      const side = document.createElement('span');
+      side.className = 'otx-row-side';
+      const badge = document.createElement('span');
+      badge.className = 'otx-badge' + (r.source === 'binance' ? ' crypto' : '');
+      badge.textContent = r.type || (r.source === 'binance' ? 'Krypto' : 'Aktie');
+      side.appendChild(badge);
+      if (r.exchange) {
+        const ex = document.createElement('span');
+        ex.className = 'otx-exch';
+        ex.textContent = r.exchange;
+        side.appendChild(ex);
+      }
+      row.appendChild(main);
+      row.appendChild(side);
+      row.addEventListener('click', () => addAndGo(r, row));
+      resultsEl.appendChild(row);
+    }
+  }
+
+  function createModal() {
+    if (modal) return;
+    injectStyles();
+    modal = document.createElement('div');
+    modal.id = 'otxModal';
+    modal.className = 'otx-modal';
+    modal.innerHTML = `
+      <div class="otx-box" role="dialog" aria-modal="true" aria-labelledby="otxTitle">
+        <div class="otx-head"><span id="otxTitle">Symbol suchen</span><button type="button" class="otx-close" id="otxClose" aria-label="Schließen">✕</button></div>
+        <div class="otx-body">
+          <input id="otxInput" class="otx-input" type="search" placeholder="Aktie, ETF oder Krypto – z. B. Apple, SAP, DAX, Doge" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+          <div id="otxStatus" class="otx-status"></div>
+          <div id="otxResults" class="otx-results"></div>
+          <div id="otxSaved" class="otx-saved"></div>
+        </div>
+      </div>`;
+    document.body.appendChild(modal);
+    inputEl = modal.querySelector('#otxInput');
+    resultsEl = modal.querySelector('#otxResults');
+    statusEl = modal.querySelector('#otxStatus');
+    savedEl = modal.querySelector('#otxSaved');
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+    modal.querySelector('#otxClose').addEventListener('click', closeModal);
+    inputEl.addEventListener('input', () => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(runSearch, 300);
+    });
+    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && modal && modal.classList.contains('open')) closeModal();
+    });
+  }
+
+  function stockSymbolSelected() {
+    const nmEl = document.getElementById('symName');
+    const nm = nmEl ? nmEl.textContent : '';
+    const be = window.__otxBackend;
+    return !!(be && nm && be.markets.some((m) => m.inst.symbol === nm && m.otSource === 'stock'));
+  }
+
+  function syncModeLabel() {
+    const modeEl = document.getElementById('mode');
+    if (!modeEl) return;
+    if (stockSymbolSelected()) {
+      if (modeEl.textContent === 'LIVE · BINANCE DATA') modeEl.textContent = 'LIVE · STOCK DATA';
+    } else if (modeEl.textContent === 'LIVE · STOCK DATA') {
+      modeEl.textContent = 'LIVE · BINANCE DATA';
+    }
+  }
+
+  function initUI() {
+    if (document.getElementById('otxSearchBtn')) return;
+    injectStyles();
+    const modeEl = document.getElementById('mode');
+    if (modeEl) {
+      new MutationObserver(syncModeLabel).observe(modeEl, { childList: true, characterData: true, subtree: true });
+      syncModeLabel();
+    }
+    const nameEl = document.getElementById('symName');
+    if (nameEl) {
+      new MutationObserver(syncModeLabel).observe(nameEl, { childList: true, characterData: true, subtree: true });
+    }
+    setTimeout(syncModeLabel, 500);
+    const header = document.querySelector('header');
+    if (header) {
+      const btn = document.createElement('button');
+      btn.id = 'otxSearchBtn';
+      btn.type = 'button';
+      btn.className = 'hbtn otx-hbtn';
+      btn.title = 'Symbol suchen (Aktien, ETFs, Krypto)';
+      btn.setAttribute('aria-label', 'Symbol suchen');
+      btn.textContent = '🔍';
+      const brand = header.querySelector('.brand');
+      if (brand && brand.nextSibling) header.insertBefore(btn, brand.nextSibling);
+      else header.appendChild(btn);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openModal();
+      });
+    }
+    const menu = document.getElementById('symMenu');
+    if (menu) {
+      const obs = new MutationObserver(() => {
+        if (menu.querySelector('.otx-menu-row')) return;
+        if (!menu.children.length) return;
+        const row = document.createElement('div');
+        row.className = 'row otx-menu-row';
+        row.innerHTML = '<span>🔍 Anderes Symbol suchen …</span>';
+        row.addEventListener('click', (e) => {
+          e.stopPropagation();
+          menu.classList.remove('open');
+          openModal();
+        });
+        menu.appendChild(row);
+      });
+      obs.observe(menu, { childList: true });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initUI);
+  } else {
+    initUI();
+  }
+})();
+ENHANCE_EOF
+[[ -s "${WORK}/enhance.js" ]] || die "enhance.js wurde nicht geschrieben."
+
+cat > "${WORK}/proxy.py" <<'PROXY_EOF'
+#!/usr/bin/env python3
+"""OpenTick data proxy for the OpenTick-Proxmox installer.
+
+Serves a small same-origin JSON API under /ot-api/ (nginx -> 127.0.0.1:8091)
+for symbol search, candles and quotes of stocks/ETFs/indices via the keyless
+public endpoints of stockanalysis.com. Crypto pairs come directly from Binance
+in the browser, so this proxy only handles non-Binance symbols.
+
+Endpoints (prefix /ot-api is optional):
+  GET /health
+  GET /search?q=apple
+  GET /candles?symbol=AAPL&tf=1d&limit=1500      tf: 1m 5m 15m 30m 1h 4h 1d 1w
+  GET /quotes?symbols=AAPL,ETR-SAP
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SA_BASE = "https://stockanalysis.com/api"
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+PORT = int(os.environ.get("OT_API_PORT", "8091"))
+SYMBOL_RE = re.compile(r"^[A-Z0-9._-]{1,24}$")
+
+# tf -> (stockanalysis chart range, resample step in seconds or None)
+TF_MAP = {
+    "1m": ("1D", None),   # 1-minute candles of the latest session
+    "5m": ("5D", None),   # 5-minute candles of the last 5 sessions
+    "15m": ("5D", 900),
+    "30m": ("5D", 1800),
+    "1h": ("5D", 3600),
+    "4h": ("5D", 14400),
+    "1d": ("5Y", None),
+    "1w": ("5Y", 604800),
+}
+
+_cache: dict[tuple, tuple[float, object]] = {}
+_lock = threading.Lock()
+
+
+def cache_get(key: tuple):
+    with _lock:
+        item = _cache.get(key)
+        if item and item[0] > time.time():
+            return item[1]
+        if item:
+            _cache.pop(key, None)
+    return None
+
+
+def cache_set(key: tuple, ttl: float, value) -> None:
+    with _lock:
+        if len(_cache) > 3000:
+            _cache.clear()
+        _cache[key] = (time.time() + ttl, value)
+
+
+def fetch_json(url: str, timeout: float = 10.0):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Referer": "https://stockanalysis.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8"))
+
+
+def clean_symbol(value: str) -> str:
+    sym = (value or "").strip().upper()
+    return sym if SYMBOL_RE.match(sym) else ""
+
+
+def sa_charts(db: str, rng: str) -> list[dict]:
+    """OHLCV bars for one stockanalysis chart range (1D/5D/1Y/5Y/...)."""
+    key = ("chart", db, rng)
+    hit = cache_get(key)
+    if hit is not None:
+        return hit
+    url = f"{SA_BASE}/charts/s/{urllib.parse.quote(db, safe='')}/{rng}/c"
+    payload = fetch_json(url)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("Ungueltige Chart-Antwort")
+    bars: list[dict] = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        try:
+            t = int(row["t"])
+            c = float(row["c"])
+            o = float(row.get("o", c))
+            h = float(row.get("h", max(o, c)))
+            l = float(row.get("l", min(o, c)))
+            v = float(row.get("v") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t > 10**12:
+            t //= 1000
+        if c <= 0 or t <= 0:
+            continue
+        if h < max(o, c):
+            h = max(o, c)
+        if l > min(o, c):
+            l = min(o, c)
+        if l <= 0:
+            l = min(o, c)
+        bars.append({"t": t, "o": o, "h": h, "l": l, "c": c, "v": v})
+    bars.sort(key=lambda b: b["t"])
+    cache_set(key, 30 if rng in ("1D", "5D") else 600, bars)
+    return bars
+
+
+def resample(bars: list[dict], step: int) -> list[dict]:
+    out: list[dict] = []
+    offset = 3 * 86400 if step == 604800 else 0  # weeks start on Monday (1970-01-01 was Thursday)
+    for b in bars:
+        bucket = ((b["t"] - offset) // step) * step + offset
+        if out and out[-1]["t"] == bucket:
+            last = out[-1]
+            if b["h"] > last["h"]:
+                last["h"] = b["h"]
+            if b["l"] < last["l"]:
+                last["l"] = b["l"]
+            last["c"] = b["c"]
+            last["v"] += b.get("v", 0)
+        else:
+            out.append({"t": bucket, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"], "v": b.get("v", 0)})
+    return out
+
+
+def candles_for(db: str, tf: str, limit: int) -> list[dict]:
+    rng, step = TF_MAP[tf]
+    bars = sa_charts(db, rng)
+    bars = resample(bars, step) if step else [dict(b) for b in bars]
+    if limit > 0:
+        bars = bars[-limit:]
+    return bars
+
+
+def sa_quote(db: str) -> dict | None:
+    key = ("quote", db)
+    hit = cache_get(key)
+    if hit is not None:
+        return hit
+    quote = None
+    try:
+        payload = fetch_json(f"{SA_BASE}/quotes/s/{urllib.parse.quote(db, safe='')}")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, dict) and data.get("p") is not None:
+            ts_raw = data.get("ts")
+            ts = int(float(ts_raw) / 1000) if ts_raw else 0
+            quote = {
+                "last": float(data.get("p")),
+                "changePct": float(data.get("cp") or 0),
+                "ts": ts,
+                "open": data.get("o"),
+                "high": data.get("h"),
+                "low": data.get("l"),
+                "prevClose": data.get("cl"),
+                "volume": data.get("v"),
+                "exchange": data.get("ex") or "",
+                "marketState": data.get("ms") or "",
+            }
+    except Exception:
+        quote = None
+    if not quote:
+        try:
+            bars = sa_charts(db, "1D")
+            if bars:
+                last = bars[-1]
+                last_close = last["c"]
+                prev = 0.0
+                try:
+                    daily = sa_charts(db, "5Y")
+                    if len(daily) >= 2:
+                        prev = daily[-2]["c"]
+                    elif daily:
+                        prev = daily[-1]["o"]
+                except Exception:
+                    prev = 0.0
+                if not prev:
+                    prev = last["o"]
+                change = ((last_close - prev) / prev * 100) if prev else 0.0
+                quote = {
+                    "last": last_close,
+                    "changePct": change,
+                    "ts": last["t"] + 59,
+                    "high": last["h"],
+                    "low": last["l"],
+                    "open": last["o"],
+                    "prevClose": prev,
+                    "volume": last.get("v", 0),
+                    "exchange": "",
+                    "marketState": "",
+                }
+        except Exception:
+            quote = None
+    if quote:
+        cache_set(key, 5, quote)
+    return quote
+
+
+def sa_search(query: str) -> list[dict]:
+    key = ("search", query.lower())
+    hit = cache_get(key)
+    if hit is not None:
+        return hit
+    payload = fetch_json(f"{SA_BASE}/search?q={urllib.parse.quote(query)}")
+    data = payload.get("data") if isinstance(payload, dict) else []
+    results: list[dict] = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("t")
+        subtype = item.get("st")
+        if kind not in ("s", "e") and not (kind == "sy" and subtype in ("s", "e")):
+            continue
+        db = str(item.get("id") or "").strip().upper()
+        if not SYMBOL_RE.match(db):
+            continue
+        path = str(item.get("s") or "")
+        exchange = path.split("/", 1)[0].upper() if "/" in path else "US"
+        typ = "ETF" if (kind == "e" or subtype == "e") else "Aktie"
+        results.append(
+            {
+                "symbol": db.replace("-", ":"),
+                "dbSymbol": db,
+                "name": str(item.get("n") or db).strip(),
+                "exchange": exchange,
+                "type": typ,
+                "source": "stock",
+                "base": db.replace("-", ":"),
+                "quote": "USD" if exchange == "US" else "",
+            }
+        )
+        if len(results) >= 20:
+            break
+    cache_set(key, 300, results)
+    return results
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OpenTickProxy/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # concise journald lines
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, {"ok": False, "error": message})
+
+    def do_HEAD(self):  # noqa: N802
+        self.do_GET()
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/ot-api/"):
+            path = path[len("/ot-api"):]
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+
+        def one(name: str) -> str:
+            vals = query.get(name) or [""]
+            return vals[0].strip()
+
+        try:
+            if path == "/health":
+                self._json(200, {"ok": True, "service": "opentick-api"})
+                return
+            if path == "/search":
+                q = one("q")[:64]
+                if not q:
+                    self._json(200, {"ok": True, "results": []})
+                    return
+                results = sa_search(q)
+                self._json(200, {"ok": True, "results": results})
+                return
+            if path == "/candles":
+                db = clean_symbol(one("symbol"))
+                tf = one("tf") or "1d"
+                if not db:
+                    self._error(400, "Parameter 'symbol' fehlt oder ist ungueltig")
+                    return
+                if tf not in TF_MAP:
+                    self._error(400, "Parameter 'tf' ungueltig (1m 5m 15m 30m 1h 4h 1d 1w)")
+                    return
+                try:
+                    limit = int(one("limit") or "1500")
+                except ValueError:
+                    limit = 1500
+                limit = max(10, min(5000, limit))
+                bars = candles_for(db, tf, limit)
+                self._json(200, {"ok": True, "symbol": db, "tf": tf, "candles": bars})
+                return
+            if path == "/quotes":
+                raw = one("symbols")
+                symbols = []
+                for part in raw.split(","):
+                    sym = clean_symbol(part)
+                    if sym and sym not in symbols:
+                        symbols.append(sym)
+                symbols = symbols[:30]
+                if not symbols:
+                    self._json(200, {"ok": True, "quotes": {}})
+                    return
+                quotes = {}
+                for sym in symbols:
+                    try:
+                        q = sa_quote(sym)
+                    except Exception:
+                        q = None
+                    if q:
+                        quotes[sym] = q
+                self._json(200, {"ok": True, "quotes": quotes})
+                return
+            self._error(404, "Unbekannter Endpunkt")
+        except urllib.error.HTTPError as exc:
+            self._error(502, f"Datenquelle HTTP {exc.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            self._error(502, f"Datenquelle nicht erreichbar: {exc}")
+        except ValueError as exc:
+            self._error(502, f"Datenquelle antwortet unerwartet: {exc}")
+        except Exception as exc:  # never leak a traceback to the client
+            self._error(500, f"Interner Fehler: {type(exc).__name__}")
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main() -> None:
+    host = os.environ.get("OT_API_HOST", "127.0.0.1")
+    httpd = Server((host, PORT), Handler)
+    sys.stderr.write(f"opentick-api listening on http://{host}:{PORT}\n")
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
+PROXY_EOF
+[[ -s "${WORK}/proxy.py" ]] || die "proxy.py wurde nicht geschrieben."
+
 echo ">>> [3/6] Terminal-Seite aus den Quellen bauen (tools/build_html.py) ..."
+printf '\n' >> "${SRC}/web/engine.js"
+cat "${WORK}/enhance.js" >> "${SRC}/web/engine.js"
 ( cd "${SRC}" && python3 tools/build_html.py ) || die "build_html.py fehlgeschlagen."
 [[ -s "${SRC}/docs/index.html" ]] || die "docs/index.html wurde nicht erzeugt."
 grep -qF '<canvas id="chart"' "${SRC}/docs/index.html" || die "Gebaute Seite enthält kein Chart-Canvas."
 grep -qF 'LocalBackend' "${SRC}/docs/index.html" || die "Gebaute Seite enthält die Browser-Engine nicht."
+grep -qF 'OpenTick-Proxmox enhancement' "${SRC}/docs/index.html" || die "Gebaute Seite enthält die Symbolsuche nicht (enhance.js)."
+grep -qF 'otxSearchBtn' "${SRC}/docs/index.html" || die "Gebaute Seite enthält den Such-Button nicht."
+grep -qF '/ot-api' "${SRC}/docs/index.html" || die "Gebaute Seite enthält den Proxy-Pfad /ot-api nicht."
 
 echo ">>> [4/6] Mobile-Overrides einarbeiten (<= 900px, Touch, kein H-Scroll) ..."
 cat > "${WORK}/mobile.css" <<'CSSEOF'
@@ -841,13 +2015,18 @@ with open(out_path, "w", encoding="utf-8") as f:
 PYEOF
 [[ -s "${WORK}/index.patched.html" ]] || die "Mobile-Override-Ausgabe fehlt."
 
-echo ">>> [5/6] Seite nach ${WEBROOT} ausrollen und VERSION schreiben ..."
+echo ">>> [5/6] Seite nach ${WEBROOT} ausrollen, Proxy + VERSION schreiben ..."
 mkdir -p "${WEBROOT}" "${INSTALL_DIR}"
 cp "${WORK}/index.patched.html" "${WEBROOT}/index.html.new"
 chmod 0644 "${WEBROOT}/index.html.new"
 mv -f "${WEBROOT}/index.html.new" "${WEBROOT}/index.html"
 chmod 0755 "${WEBROOT}"
+if ! id -u opentick >/dev/null 2>&1; then
+  useradd --system --no-create-home --home-dir "${INSTALL_DIR}" --shell /usr/sbin/nologin opentick
+fi
+install -o root -g opentick -m 0640 "${WORK}/proxy.py" "${INSTALL_DIR}/proxy.py"
 SHA="$(sha256sum "${WEBROOT}/index.html" | awk '{print $1}')"
+PROXY_SHA="$(sha256sum "${INSTALL_DIR}/proxy.py" | awk '{print $1}')"
 printf '%s\n' "${PORT}" > "${INSTALL_DIR}/PORT"
 cat > "${INSTALL_DIR}/VERSION" <<VER
 app=OpenTick
@@ -857,9 +2036,10 @@ upstream_ref=${UPSTREAM_REF}
 mode=${MODE}
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 sha256=${SHA}
+proxy_sha256=${PROXY_SHA}
 VER
 
-echo ">>> [6/6] nginx-Konfiguration + systemd-Service ..."
+echo ">>> [6/6] nginx-Konfiguration + systemd-Services (opentick + opentick-api) ..."
 systemctl disable --now nginx.service >/dev/null 2>&1 || true
 mkdir -p /etc/opentick /var/log/opentick
 cat > /etc/opentick/nginx.conf <<NGINX
@@ -883,6 +2063,16 @@ http {
             add_header Referrer-Policy "strict-origin-when-cross-origin" always;
             try_files \$uri =404;
         }
+        location /ot-api/ {
+            proxy_pass http://127.0.0.1:8091;
+            proxy_http_version 1.1;
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_connect_timeout 5s;
+            proxy_send_timeout 30s;
+            proxy_read_timeout 30s;
+            add_header Cache-Control "no-store" always;
+        }
         location / { try_files \$uri \$uri/ =404; }
     }
 }
@@ -905,15 +2095,48 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 
+cat > /etc/systemd/system/opentick-api.service <<'APIUNIT_EOF'
+[Unit]
+Description=OpenTick data proxy (stocks and ETFs via stockanalysis.com)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opentick
+Group=opentick
+ExecStart=/usr/bin/python3 /opt/opentick/proxy.py
+Environment=OT_API_PORT=8091
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+APIUNIT_EOF
+
+nginx -t -c /etc/opentick/nginx.conf >/dev/null || die "nginx-Konfiguration ist ungültig (/etc/opentick/nginx.conf)."
 systemctl daemon-reload
-systemctl enable opentick.service >/dev/null 2>&1 || true
+systemctl enable opentick.service opentick-api.service >/dev/null 2>&1 || true
+systemctl restart opentick-api.service
 systemctl restart opentick.service
 
 READY=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if systemctl is-active --quiet opentick.service; then
+  if systemctl is-active --quiet opentick.service && systemctl is-active --quiet opentick-api.service; then
     CODE="$(curl -sL --max-time 5 -o "${WORK}/check.html" -w '%{http_code}' "http://127.0.0.1:${PORT}/" || true)"
-    if [[ "${CODE}" == "200" ]] && grep -qF '<canvas id="chart"' "${WORK}/check.html"; then
+    API_CODE="$(curl -sL --max-time 5 -o "${WORK}/check-api.json" -w '%{http_code}' "http://127.0.0.1:${PORT}/ot-api/health" || true)"
+    if [[ "${CODE}" == "200" ]] && grep -qF '<canvas id="chart"' "${WORK}/check.html" \
+       && [[ "${API_CODE}" == "200" ]] && grep -qF '"ok": true' "${WORK}/check-api.json"; then
       READY=1
       break
     fi
@@ -921,15 +2144,16 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 if [[ "${READY}" != "1" ]]; then
-  err "opentick.service/HTTP-Check im Container fehlgeschlagen."
-  systemctl status opentick.service --no-pager -l || true
+  err "opentick.service/opentick-api.service/HTTP-Check im Container fehlgeschlagen."
+  systemctl status opentick.service opentick-api.service --no-pager -l || true
   journalctl -u opentick.service -n 40 --no-pager || true
+  journalctl -u opentick-api.service -n 40 --no-pager || true
   cat /var/log/opentick/nginx-error.log 2>/dev/null || true
   exit 1
 fi
 CTYPE="$(curl -sL --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:${PORT}/" || true)"
 [[ "${CTYPE}" == text/html* ]] || die "Content-Type der Seite ist '${CTYPE}' (erwartet text/html)."
-echo "OK: OpenTick ${MODE} abgeschlossen (Port ${PORT}, sha256 ${SHA:0:12}...)."
+echo "OK: OpenTick ${MODE} abgeschlossen (Port ${PORT}, Seite ${SHA:0:12}..., Proxy ${PROXY_SHA:0:12}...)."
 INNEREOF
   chmod +x "$TMP_DIR/setup-inner.sh"
 }
@@ -963,6 +2187,13 @@ verify_installation() {
     die "Service ${SERVICE_NAME} ist nicht aktiv (Status: ${active:-unbekannt})."
   fi
 
+  active=$(pct exec "$id" -- systemctl is-active "${SERVICE_NAME}-api" 2>/dev/null | tr -d '[:space:]' || true)
+  if [[ "$active" == "active" ]]; then
+    ok "systemctl is-active ${SERVICE_NAME}-api → active"
+  else
+    die "Service ${SERVICE_NAME}-api (Aktien-Proxy) ist nicht aktiv (Status: ${active:-unbekannt})."
+  fi
+
   code=$(pct exec "$id" -- curl -sL --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${APP_PORT}/" 2>/dev/null || true)
   if [[ "$code" == "200" ]]; then
     ok "Web-UI im Container: HTTP 200 (Port ${APP_PORT})"
@@ -975,10 +2206,29 @@ verify_installation() {
   if [[ "$code" != "200" ]]; then
     die "Web-UI vom Host nicht erreichbar: http://${ip}:${APP_PORT}/ → HTTP ${code:-000}."
   fi
-  if ! grep -qF '<canvas id="chart"' "$body" 2>/dev/null || ! grep -qF 'OpenTick-Proxmox mobile override' "$body" 2>/dev/null; then
-    die "Antwort von http://${ip}:${APP_PORT}/ ist nicht die erwartete OpenTick-Seite (Canvas/Mobile-Override fehlt)."
+  if ! grep -qF '<canvas id="chart"' "$body" 2>/dev/null \
+     || ! grep -qF 'OpenTick-Proxmox mobile override' "$body" 2>/dev/null \
+     || ! grep -qF 'OpenTick-Proxmox enhancement' "$body" 2>/dev/null \
+     || ! grep -qF 'otxSearchBtn' "$body" 2>/dev/null; then
+    die "Antwort von http://${ip}:${APP_PORT}/ ist nicht die erwartete OpenTick-Seite (Canvas/Mobile-Override/Symbolsuche fehlt)."
   fi
-  ok "Web-UI vom Host erreichbar: http://${ip}:${APP_PORT}/ (HTTP 200, OpenTick-Seite inkl. Mobile-Override)"
+  ok "Web-UI vom Host erreichbar: http://${ip}:${APP_PORT}/ (HTTP 200, inkl. Symbolsuche)"
+
+  body="$TMP_DIR/verify-api-health.json"
+  code=$(curl -sL --max-time 8 -o "$body" -w '%{http_code}' "http://${ip}:${APP_PORT}/ot-api/health" 2>/dev/null || true)
+  if [[ "$code" != "200" ]] || ! grep -qF '"ok": true' "$body" 2>/dev/null; then
+    die "Aktien-Proxy nicht erreichbar: http://${ip}:${APP_PORT}/ot-api/health → HTTP ${code:-000}."
+  fi
+  ok "Aktien-Proxy vom Host erreichbar: /ot-api/health (HTTP 200)"
+
+  body="$TMP_DIR/verify-api-candles.json"
+  code=$(curl -sL --max-time 15 -o "$body" -w '%{http_code}' \
+    "http://${ip}:${APP_PORT}/ot-api/candles?symbol=AAPL&tf=1d&limit=5" 2>/dev/null || true)
+  if [[ "$code" == "200" ]] && grep -qF '"candles"' "$body" 2>/dev/null; then
+    ok "Datenquelle Aktien (Beispiel AAPL) liefert Kerzen"
+  else
+    warn "Datenquelle Aktien (Beispiel AAPL) antwortet nicht (HTTP ${code:-000}) – Proxy läuft, Upstream evtl. gerade nicht erreichbar."
+  fi
 }
 
 print_summary() {
@@ -992,14 +2242,16 @@ print_summary() {
   echo "${BOLD}╚══════════════════════════════════════════════════════════════╝${CL}"
   echo -e "  Web-UI    : ${GN}http://${ip}:${APP_PORT}/${CL}"
   echo "  Container : ${CT_ID} (${CT_HOSTNAME}) – ${CT_CORES} vCPU / ${CT_MEMORY} MB RAM / ${CT_ROOTFS} GB Disk (${storage_info})"
-  echo "  Service   : ${SERVICE_NAME}.service (nginx, Restart=always, onboot=1)"
+  echo "  Service   : ${SERVICE_NAME}.service (nginx, Restart=always) + ${SERVICE_NAME}-api.service (Aktien-Proxy, 127.0.0.1:8091)"
   if [[ -n "$CT_PASSWORD" ]]; then
     echo "  Root-PW   : ${CT_PASSWORD} (wird einmal angezeigt – danach ändern!)"
   fi
   echo
-  echo "  App: offizielle OpenTick-Browser-App (130 KB, eine HTML-Seite)."
-  echo "       Live-Kurse holt dein Browser direkt von Binance (öffentliche API, kein Key);"
-  echo "       sonst simuliert. Paper-Konto/Zeichnungen bleiben im Browser (localStorage)."
+  echo "  App: offizielle OpenTick-Browser-App (130 KB, eine HTML-Seite) + Symbolsuche."
+  echo "       🔍 im Terminal (oder Symbol-Menü → '🔍 Anderes Symbol suchen …') öffnet die Suche:"
+  echo "       alle Binance-USDT-Paare (Krypto, direkt im Browser) sowie Aktien, ETFs und"
+  echo "       internationale Börsen (über opentick-api-Proxy, Daten von stockanalysis.com)."
+  echo "       Paper-Konto/Zeichnungen bleiben im Browser (localStorage)."
   echo "  Repo: https://github.com/${REPO_OWNER}/${REPO_NAME}"
   echo
   echo "  Update    : ${ONE_LINER} --update"
@@ -1154,6 +2406,12 @@ do_status() {
     err "Service   : ${SERVICE_NAME} NICHT aktiv"
     info "Logs: pct exec ${ct_id} -- journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
   fi
+  if pct exec "$ct_id" -- systemctl is-active --quiet "${SERVICE_NAME}-api" 2>/dev/null; then
+    ok "Proxy     : ${SERVICE_NAME}-api aktiv"
+  else
+    err "Proxy     : ${SERVICE_NAME}-api NICHT aktiv"
+    info "Logs: pct exec ${ct_id} -- journalctl -u ${SERVICE_NAME}-api -n 50 --no-pager"
+  fi
 
   local port=""
   port=$(get_ct_port "$ct_id")
@@ -1169,6 +2427,13 @@ do_status() {
       ok "Web-UI    : http://${ip}:${port}/ (HTTP 200)"
     else
       warn "Web-UI    : http://${ip}:${port}/ (HTTP ${code:-000})"
+    fi
+    local api_code=""
+    api_code=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${port}/ot-api/health" || true)
+    if [[ "$api_code" == "200" ]]; then
+      ok "Symbolsuche: http://${ip}:${port}/ot-api/health (HTTP 200)"
+    else
+      warn "Symbolsuche: http://${ip}:${port}/ot-api/health (HTTP ${api_code:-000})"
     fi
   fi
 
