@@ -170,7 +170,30 @@ harness/ui_check.py              Playwright-Mobile-Check (320–430 px, Zuständ
 - Vorher **Backup/Snapshot** der bestehenden PVE-Konfiguration bzw. CTs/VMs machen.
 - **Tests:** Mock-Harness deckt Hilfe/Validierung, Install, Storage-Formate
   (PVE-9-KiB, GiB-mit-%, Byte-alt), Template-Arch, DNS-Fallback, Spawn-/Create-Fehler,
-  Verifikationsfehler, Update, Status und Uninstall ab.
+  Verifikationsfehler, Update, Status und Uninstall ab: **174 Assertions, 0 FAIL**
+  (`bash harness/run.sh`), `shellcheck -S warning` sauber, `bash -n` grün.
+
+## Live-Test-Nachweis
+
+**Real auf Proxmox VE 9.1.1 getestet (2026-12-21, ProxSmartHome 10.120.1.11):**
+
+- **Frischer Install** über den veröffentlichten One-Liner
+  (`raw.githubusercontent.com/HatchetMan111/OpenTradingTickServer/main/install/opentick.sh`,
+  Commit `02223c9`, Raw-Hash identisch mit lokal) → **Exit 0**
+- **CT 117 `opentick` @ `10.120.1.193:8080`**, `unprivileged: 1`, `onboot: 1`,
+  `features: nesting=1,keyctl=1`, Storage `local` (rootfs 4 GB), 1 vCPU / 512 MB RAM
+- Installer-Verifikation: `systemctl is-active opentick` = `active`; HTTP-Check
+  `GET /` = `200` (im CT und vom Host), Seite enthält `<canvas id="chart">` und den
+  Mobile-Override; Header `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
+- **Reboot-Test** (`pct reboot 117`): Service wieder `active`, HTTP `200`,
+  IP unverändert `10.120.1.193`, `onboot: 1`
+- **Update-Test** (`--update` über denselben One-Liner): **Exit 0**, Seite unverändert
+  (`sha256 29bd3dd5e79c…`), Service + HTTP danach grün
+- **Status-Test** (`--status`): Exit 0, Service aktiv, Version/SHA angezeigt
+- **UI-Mobile-Check** (Playwright/Chromium gegen `http://10.120.1.193:8080`):
+  9 Zustände × 6 Breiten (320/360/375/390/414/430 px) → **0 Probleme**
+  (kein H-Scroll, Inputs ≥ 16 px, Touch-Ziele ≥ 40 px, keine JS-Fehler); Screenshots
+  in `/tmp/ot-live-shots/`
 
 ## Credits & Lizenz
 
